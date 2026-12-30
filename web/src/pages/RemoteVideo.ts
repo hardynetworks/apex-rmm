@@ -7,12 +7,13 @@ export type StreamSettings = {
   mode: 'auto' | 'images'; // auto = video when this browser and the device can do it
   fps: number; // 15 / 30 / 60 / 120
   bw: number; // kbit/s limit, 0 = automatic
-  scale: number; // 1, 0.75, 0.5
+  scale: number; // 0 = automatic (match the viewer window), or 1, 0.75, 0.5
   direct: boolean; // try WebRTC for a direct path
   clip: boolean; // share the clipboard with the remote computer
+  enc: '' | 'hw' | 'sw'; // H.264 encoder on the device: automatic (GPU first), GPU, software
 };
 
-export const DEFAULT_SETTINGS: StreamSettings = { mode: 'auto', fps: 60, bw: 0, scale: 1, direct: true, clip: true };
+export const DEFAULT_SETTINGS: StreamSettings = { mode: 'auto', fps: 60, bw: 0, scale: 0, direct: true, clip: true, enc: '' };
 
 export function loadSettings(): StreamSettings {
   try {
@@ -27,10 +28,19 @@ export function saveSettings(s: StreamSettings) {
   try { localStorage.setItem('apex-rd-stream', JSON.stringify(s)); } catch {}
 }
 
-/** The "opt" message for the agent. vc = this viewer can decode H.264. */
-export function optMessage(s: StreamSettings, vc: boolean) {
+/** The "opt" message for the agent. vc = this viewer can decode H.264; auto = the scale to use
+ * when the setting is automatic (the device scales its screen down to what the window shows). */
+export function optMessage(s: StreamSettings, vc: boolean, auto = 1) {
   const q = s.bw === 0 ? 65 : s.bw < 3000 ? 40 : s.bw < 10000 ? 60 : 80; // JPEG quality for image mode
-  return { t: 'opt', q, s: s.scale, fps: s.fps, v: 2, vc, bw: s.bw, mode: s.mode, clip: s.clip };
+  return { t: 'opt', q, s: s.scale || auto, fps: s.fps, v: 2, vc, bw: s.bw, mode: s.mode, clip: s.clip, enc: s.enc };
+}
+
+/** The scale that fits a nativeW x nativeH screen into a viewW x viewH window (CSS pixels) at
+ * this display's pixel density, rounded up to a 5% step so nothing is ever upscaled. */
+export function fitScale(nativeW: number, nativeH: number, viewW: number, viewH: number, dpr = window.devicePixelRatio || 1) {
+  if (!nativeW || !nativeH || !viewW || !viewH) return 1;
+  const s = Math.min(viewW / nativeW, viewH / nativeH) * dpr;
+  return Math.max(0.25, Math.min(1, Math.ceil(s * 20) / 20));
 }
 
 let support: Promise<boolean> | null = null;
@@ -66,6 +76,9 @@ export class VideoSink {
   private dec: any = null;
   private configured = '';
   private waitingKey = true;
+  private keyAsked = 0; // when a keyframe was last requested
+  private errors: number[] = []; // times of recent decoder errors
+  private hw: 'no-preference' | 'prefer-software' = 'no-preference';
   frames = 0; // frames painted (reset by the caller for fps)
   constructor(
     private canvas: () => HTMLCanvasElement | null,
@@ -96,12 +109,20 @@ export class VideoSink {
         this.onPainted(seq);
       },
       error: () => {
-        // Corrupt or unsupported data: start over from a keyframe.
+        // Corrupt or unsupported data: start over from a keyframe. Some graphics drivers' decoders
+        // keep failing on screen video (odd sizes, driver resets); after a few failures in a
+        // minute, decode in software instead, which always works.
+        const now = performance.now();
+        this.errors = this.errors.filter((t) => now - t < 60000).concat(now);
+        if (this.errors.length >= 3 && this.hw !== 'prefer-software') {
+          this.hw = 'prefer-software';
+          this.errors = [];
+        }
         this.reset();
-        this.requestKey();
+        this.askKey(true);
       },
     });
-    this.dec.configure({ codec, optimizeForLatency: true, hardwareAcceleration: 'no-preference' });
+    this.dec.configure({ codec, optimizeForLatency: true, hardwareAcceleration: this.hw });
     this.configured = codec;
   }
 
@@ -113,6 +134,7 @@ export class VideoSink {
     if (this.waitingKey) {
       if (!key) {
         this.onPainted(seq); // keep the agent's flow control moving
+        this.askKey(); // in case the first request was lost or the agent skipped that frame
         return;
       }
       this.waitingKey = false;
@@ -124,12 +146,23 @@ export class VideoSink {
     if (!this.dec || this.dec.state !== 'configured') return;
     if (this.dec.decodeQueueSize > 30) { // hopelessly behind: resync
       this.reset();
-      this.requestKey();
+      this.askKey(true);
       return;
     }
     const Chunk = (window as any).EncodedVideoChunk;
     this.dec.decode(new Chunk({ type: key ? 'key' : 'delta', timestamp: seq * 1000, data }));
   }
+
+  /** Asks the agent for a keyframe, at most once a second unless now is set. */
+  private askKey(now = false) {
+    const t = performance.now();
+    if (!now && t - this.keyAsked < 1000) return;
+    this.keyAsked = t;
+    this.requestKey();
+  }
+
+  /** Whether the decoder fell back to software after repeated hardware failures. */
+  get software() { return this.hw === 'prefer-software'; }
 
   close() {
     try { this.dec?.close(); } catch {}

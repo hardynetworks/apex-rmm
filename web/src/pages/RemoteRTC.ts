@@ -12,6 +12,7 @@ export class RTCLink {
   private live = false;
   private drawing = 0;
   frames = 0;
+  lastPaint = 0; // when a direct-path frame was last painted
 
   constructor(
     private sendSignal: (m: any) => void,
@@ -50,11 +51,16 @@ export class RTCLink {
       this.video.srcObject = ev.streams[0] || new MediaStream([ev.track]);
       this.video.play().catch(() => {});
     };
+    let dropTimer = 0;
     pc.onconnectionstatechange = () => {
       if (pc !== this.pc) return;
+      clearTimeout(dropTimer);
       if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-        this.setLive(false);
-        this.onState('relay', 'no direct connection');
+        this.fallBack('no direct connection');
+      } else if (pc.connectionState === 'disconnected') {
+        // Often comes back by itself; if it doesn't within a few seconds, go via the server
+        // rather than leave the picture and the mouse frozen.
+        dropTimer = window.setTimeout(() => { if (pc === this.pc && pc.connectionState !== 'connected') this.fallBack('direct connection lost'); }, 3000);
       }
     };
     await pc.setLocalDescription(await pc.createOffer());
@@ -66,8 +72,15 @@ export class RTCLink {
     });
     if (pc !== this.pc) return;
     this.sendSignal({ t: 'rtc-offer', sdp: pc.localDescription!.sdp });
-    // Give up on the direct path if it isn't carrying video within a while.
-    setTimeout(() => { if (pc === this.pc && !this.live) this.onState('relay', 'no direct connection'); }, 12000);
+    // Give up on the direct path if it isn't carrying video within a while (and close it, so it
+    // can't take over later in the middle of the session).
+    setTimeout(() => { if (pc === this.pc && !this.live) this.fallBack('no direct connection'); }, 12000);
+  }
+
+  /** Stops the direct path and goes back to the websocket through the server. */
+  fallBack(why: string) {
+    this.stop();
+    this.onState('relay', why);
   }
 
   /** Handles rtc-* messages from the agent. Returns true if it was one. */
@@ -91,6 +104,7 @@ export class RTCLink {
     if (on === this.live) return;
     this.live = on;
     if (on) {
+      this.lastPaint = performance.now();
       this.onState('direct');
       this.paintLoop();
     } else if (this.drawing) {
@@ -108,6 +122,7 @@ export class RTCLink {
       if (ctx && v.videoWidth) {
         ctx.drawImage(this.video, 0, 0, c!.width, c!.height);
         this.frames++;
+        this.lastPaint = performance.now();
         this.onPainted();
       }
       this.drawing = v.requestVideoFrameCallback ? v.requestVideoFrameCallback(paint) : requestAnimationFrame(paint);

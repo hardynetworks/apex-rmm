@@ -393,6 +393,13 @@ func (h *Hub) attachDesktopAgent(d *desktopSession, ws *websocket.Conn) {
 	_ = ws.Close()
 }
 
+// Remote desktop keep-alive: ping every desktopPingEvery; an end that sends nothing (not even a
+// pong) for desktopDeadAfter is treated as gone and the session ends, so the viewer can reconnect.
+const (
+	desktopPingEvery = 10 * time.Second
+	desktopDeadAfter = 30 * time.Second
+)
+
 // runDesktopViewer pipes frames between the browser and the helper. observe (optional) sees
 // every text message from the viewer, for auditing file transfers.
 func (h *Hub) runDesktopViewer(d *desktopSession, viewer *websocket.Conn, observe func([]byte)) {
@@ -411,6 +418,30 @@ func (h *Hub) runDesktopViewer(d *desktopSession, viewer *websocket.Conn, observ
 	agent := d.agentConn
 	agent.SetReadLimit(64 << 20)
 	viewer.SetReadLimit(4 << 20) // file upload chunks
+	// Keep-alive: ping both ends and give up on one that stops answering. Without this a
+	// connection that silently died (a laptop going to sleep, Wi-Fi switching, a proxy timing
+	// out) left the viewer showing a frozen picture until the window was closed.
+	for _, ws := range []*websocket.Conn{agent, viewer} {
+		ws := ws
+		_ = ws.SetReadDeadline(time.Now().Add(desktopDeadAfter))
+		ws.SetPongHandler(func(string) error { return ws.SetReadDeadline(time.Now().Add(desktopDeadAfter)) })
+	}
+	go func() {
+		t := time.NewTicker(desktopPingEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-d.done:
+				return
+			case <-t.C:
+				dl := time.Now().Add(10 * time.Second)
+				if viewer.WriteControl(websocket.PingMessage, nil, dl) != nil || agent.WriteControl(websocket.PingMessage, nil, dl) != nil {
+					d.finish()
+					return
+				}
+			}
+		}
+	}()
 	go func() {
 		defer d.finish()
 		for {
@@ -419,6 +450,7 @@ func (h *Hub) runDesktopViewer(d *desktopSession, viewer *websocket.Conn, observ
 				_ = viewer.WriteMessage(websocket.TextMessage, []byte(`{"t":"error","error":"desktop session ended"}`))
 				return
 			}
+			_ = agent.SetReadDeadline(time.Now().Add(desktopDeadAfter))
 			_ = viewer.SetWriteDeadline(time.Now().Add(30 * time.Second))
 			if err := viewer.WriteMessage(mt, b); err != nil {
 				return
@@ -436,6 +468,7 @@ func (h *Hub) runDesktopViewer(d *desktopSession, viewer *websocket.Conn, observ
 			d.finish()
 			return
 		}
+		_ = viewer.SetReadDeadline(time.Now().Add(desktopDeadAfter))
 		if observe != nil && mt == websocket.TextMessage {
 			observe(b)
 		}

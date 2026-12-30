@@ -280,6 +280,15 @@ func (e *H264Encoder) SetRate(bitrate int, fps float64) {
 	}
 }
 
+// Size returns the encoded picture size.
+func (e *H264Encoder) Size() (int, int) { return e.W, e.H }
+
+// Name describes the encoder for the viewer's stats.
+func (e *H264Encoder) Name() string { return "OpenH264 " + e.lib.version + " (software)" }
+
+// Hardware reports whether the GPU does the encoding.
+func (e *H264Encoder) Hardware() bool { return false }
+
 // Bitrate returns the current target bitrate.
 func (e *H264Encoder) Bitrate() int { return e.bitrate }
 
@@ -344,17 +353,27 @@ func ptrFrom(p uintptr) unsafe.Pointer { return *(*unsafe.Pointer)(unsafe.Pointe
 // bgraToI420 converts the top-left w x h of f (BGRA) to I420, BT.709 limited range.
 func bgraToI420(f *Frame, dst []byte, w, h int) {
 	ySize := w * h
+	bgraToYUV420(f, w, h, dst[:ySize], w, dst[ySize:ySize+ySize/4], dst[ySize+ySize/4:], w/2, 1)
+}
+
+// bgraToNV12 converts the top-left w x h of f (BGRA) to NV12 (a Y plane, then interleaved UV),
+// BT.709 limited range, with rows stride bytes apart in both planes.
+func bgraToNV12(f *Frame, y, uv []byte, w, h, stride int) {
+	bgraToYUV420(f, w, h, y, stride, uv, uv[1:], stride, 2)
+}
+
+// bgraToYUV420 converts to 4:2:0 planes: Y rows yStride apart; U and V rows cStride apart with
+// samples step bytes apart (1 for I420's separate planes, 2 for NV12's interleaved one).
+func bgraToYUV420(f *Frame, w, h int, Y []byte, yStride int, U, V []byte, cStride, step int) {
 	cw := w / 2
-	U := dst[ySize : ySize+ySize/4]
-	V := dst[ySize+ySize/4:]
 	parallelFor((h/2+15)/16, func(band int) {
 		for cy := band * 16; cy < min(h/2, (band+1)*16); cy++ {
 			r0 := f.Pix[(2*cy)*f.Stride:]
 			r1 := f.Pix[(2*cy+1)*f.Stride:]
-			y0 := dst[(2*cy)*w : (2*cy)*w+w]
-			y1 := dst[(2*cy+1)*w : (2*cy+1)*w+w]
-			u := U[cy*cw : cy*cw+cw]
-			v := V[cy*cw : cy*cw+cw]
+			y0 := Y[(2*cy)*yStride : (2*cy)*yStride+w]
+			y1 := Y[(2*cy+1)*yStride : (2*cy+1)*yStride+w]
+			u := U[cy*cStride:]
+			v := V[cy*cStride:]
 			for cx := 0; cx < cw; cx++ {
 				i := cx * 8
 				var sr, sg, sb int32
@@ -372,8 +391,8 @@ func bgraToI420(f *Frame, dst []byte, w, h int) {
 						sb += b
 					}
 				}
-				u[cx] = byte((-26*sr-87*sg+112*sb+512)>>10 + 128)
-				v[cx] = byte((112*sr-102*sg-10*sb+512)>>10 + 128)
+				u[cx*step] = byte((-26*sr-87*sg+112*sb+512)>>10 + 128)
+				v[cx*step] = byte((112*sr-102*sg-10*sb+512)>>10 + 128)
 			}
 		}
 	})

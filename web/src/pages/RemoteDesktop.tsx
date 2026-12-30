@@ -7,15 +7,19 @@ import { native } from '../native';
 import { FileLink, FilesPanel, droppedItems, useTransfers } from './RemoteFiles';
 import { RTCLink } from './RemoteRTC';
 import { VMPanel, powerLabel, useDeviceVM } from './VMManage';
-import { StreamSettings, VideoSink, h264Supported, loadSettings, optMessage, saveSettings } from './RemoteVideo';
+import { StreamSettings, VideoSink, fitScale, h264Supported, loadSettings, optMessage, saveSettings } from './RemoteVideo';
 
 type Display = { name: string; w: number; h: number; primary: boolean };
 
-type AgentStats = { mode: string; codec: string; fps: number; kbps: number; target: number; rtt: number; cap: number; enc: number; capture: string; congested: boolean };
+type AgentStats = { mode: string; codec: string; fps: number; kbps: number; target: number; rtt: number; cap: number; enc: number; capture: string; congested: boolean; encoder?: string; hwenc?: string };
 
 const FPS_OPTIONS = [15, 30, 60, 120];
 const BW_OPTIONS: [number, string][] = [[0, 'Automatic'], [1000, '1 Mbit/s'], [2000, '2 Mbit/s'], [5000, '5 Mbit/s'], [10000, '10 Mbit/s'], [20000, '20 Mbit/s'], [50000, '50 Mbit/s']];
-const SCALE_OPTIONS: [number, string][] = [[1, 'Full'], [0.75, '75%'], [0.5, '50%']];
+const SCALE_OPTIONS: [number, string][] = [[0, 'Auto'], [1, 'Full'], [0.75, '75%'], [0.5, '50%']];
+// Reconnecting after a dropped connection: wait this long before each try, then give up.
+const RETRY_DELAYS = [1000, 2000, 4000, 8000, 15000];
+// No message at all from the device for this long means the session is stuck: reconnect.
+const STALL_MS = 10000;
 
 export function RemoteDesktop({ id }: { id: string }) {
   const dev = useFetch<any>('/devices/' + id);
@@ -28,8 +32,12 @@ export function RemoteDesktop({ id }: { id: string }) {
   const sinkRef = useRef<VideoSink | null>(null);
   const rtcRef = useRef<RTCLink | null>(null);
   const [path, setPath] = useState<'connecting' | 'direct' | 'relay'>('relay');
-  const size = useRef({ w: 0, h: 0 });
-  const [status, setStatus] = useState<'starting' | 'connecting' | 'live' | 'ended'>('starting');
+  const size = useRef({ w: 0, h: 0, scale: 1 });
+  const [dims, setDims] = useState({ w: 0, h: 0 });
+  const [status, setStatus] = useState<'starting' | 'connecting' | 'live' | 'reconnecting' | 'ended'>('starting');
+  const retries = useRef(0);
+  const userEnded = useRef(false);
+  const autoScale = useRef(1); // the scale sent for the Auto resolution setting
   const [error, setError] = useState('');
   const [warning, setWarning] = useState('');
   const [displays, setDisplays] = useState<Display[]>([]);
@@ -90,8 +98,23 @@ export function RemoteDesktop({ id }: { id: string }) {
     let closed = false;
     let frames = 0;
     let bytes = 0;
+    let gotHello = false;
+    let lastMsg = performance.now();
+    let watchdog = 0;
+    let retryTimer = 0;
     setError('');
-    setStatus('starting');
+    setStatus(retries.current ? 'reconnecting' : 'starting');
+    // A dropped or stuck connection reconnects by itself (a new session, same settings) instead
+    // of leaving a frozen picture; after a few failed tries it stops and offers Reconnect.
+    const retry = () => {
+      if (closed || userEnded.current) return;
+      const n = retries.current;
+      if (n >= RETRY_DELAYS.length) { setStatus('ended'); return; }
+      retries.current = n + 1;
+      setError(''); // "desktop session ended" from the server isn't a reason to stop
+      setStatus('reconnecting');
+      retryTimer = window.setTimeout(() => setGen((g) => g + 1), RETRY_DELAYS[n]);
+    };
     const statTimer = setInterval(() => {
       setStats({ fps: frames, kbps: Math.round((bytes * 8) / 1000) });
       frames = 0;
@@ -101,8 +124,10 @@ export function RemoteDesktop({ id }: { id: string }) {
     (async () => {
       let sid: string;
       try {
-        sid = (await api.post(`/devices/${id}/desktop`)).session_id;
+        sid = (await api.post(`/devices/${id}/desktop`, {}, 8000)).session_id;
       } catch (e: any) {
+        if (closed) return;
+        if (retries.current > 0 && retries.current < RETRY_DELAYS.length) { retry(); return; } // the device may be reconnecting too
         setError(e.message);
         setStatus('ended');
         return;
@@ -130,7 +155,18 @@ export function RemoteDesktop({ id }: { id: string }) {
         (p) => setPath(p),
       );
       rtcRef.current = rtc;
+      // A connection that stopped delivering anything is stuck (e.g. a network change left it
+      // half-open). Don't wait for the browser to notice, which can take minutes: drop it and
+      // reconnect now.
+      watchdog = window.setInterval(() => {
+        if (gotHello && ws.readyState === 1 && performance.now() - lastMsg > STALL_MS) {
+          ws.onclose = null;
+          ws.close();
+          onEnded();
+        }
+      }, 2000);
       ws.onmessage = (ev) => {
+        lastMsg = performance.now();
         if (typeof ev.data === 'string') {
           const m = JSON.parse(ev.data);
           if (files && files.handle(m)) return;
@@ -144,7 +180,9 @@ export function RemoteDesktop({ id }: { id: string }) {
             setDisplays(m.displays || []);
             setDisplay(m.display || 0);
             setWarning(m.warning || '');
-            ws.send(JSON.stringify(optMessage(settingsRef.current, vc)));
+            ws.send(JSON.stringify(optMessage(settingsRef.current, vc, autoScale.current)));
+            gotHello = true;
+            retries.current = 0;
             if (m.files && !files) {
               files = new FileLink(ws);
               setLink(files);
@@ -153,17 +191,21 @@ export function RemoteDesktop({ id }: { id: string }) {
             const st = settingsRef.current;
             if (vc && st.mode === 'auto' && st.direct && RTCLink.supported() && !rtc.isLive) rtc.start().catch(() => setPath('relay'));
           } else if (m.t === 'size') {
-            size.current = { w: m.w, h: m.h };
+            size.current = { w: m.w, h: m.h, scale: m.scale || 1 };
+            setDims({ w: m.w, h: m.h });
             const c = canvas.current!;
             c.width = m.w;
             c.height = m.h;
             if (m.video) video.reset();
           } else if (m.t === 'stats') {
             setAgentStats(m);
+            // The direct path says it's live but nothing has been painted for a while although the
+            // device is sending: go back through the server.
+            if (rtc.isLive && m.fps >= 1 && document.visibilityState === 'visible' && performance.now() - rtc.lastPaint > 4000) rtc.fallBack('direct path stalled');
           } else if (m.t === 'notice') {
             setNotice(m.text);
           } else if (m.t === 'error') {
-            setError(m.error);
+            if (!gotHello) setError(m.error); // after the start it only says the session ended: we reconnect
           }
           return;
         }
@@ -175,17 +217,27 @@ export function RemoteDesktop({ id }: { id: string }) {
           return;
         }
         // decode sequentially so tiles land in order
-        queue = queue.then(() => drawFrame(buf)).then(() => {
+        // Always acknowledge, even when a tile fails to decode: a missing ack stalls the stream.
+        queue = queue.then(() => drawFrame(buf)).catch(() => {}).then(() => {
           frames++;
           if (ws.readyState === 1) ws.send('{"t":"ack"}');
-        }).catch(() => {});
+        });
       };
-      ws.onclose = () => {
+      let ended = false;
+      const onEnded = () => {
+        if (ended) return;
+        ended = true;
+        clearInterval(watchdog);
         rtc.destroy();
         files?.close();
         video.close();
-        if (!closed) setStatus('ended');
+        if (closed) return;
+        // Reconnect if the session had started (or we were already retrying); a session that
+        // never started shows its error instead.
+        if (gotHello || retries.current > 0) retry();
+        else setStatus('ended');
       };
+      ws.onclose = onEnded;
     })();
 
     // Protocol 1: 0x01 | u16 n | n * (u16 x,y,w,h | u32 len | jpeg)
@@ -240,6 +292,8 @@ export function RemoteDesktop({ id }: { id: string }) {
 
     return () => {
       closed = true;
+      clearInterval(watchdog);
+      clearTimeout(retryTimer);
       setLink(null);
       rtcRef.current?.destroy();
       rtcRef.current = null;
@@ -248,6 +302,29 @@ export function RemoteDesktop({ id }: { id: string }) {
       wsRef.current = null;
     };
   }, [id, gen]);
+
+  // Auto resolution: ask the device for its screen at the size this window shows it (at this
+  // display's pixel density), so it isn't sent at full size only to be shrunk here. Re-asks when
+  // the window changes size by more than a little.
+  useEffect(() => {
+    const el = stage.current;
+    if (!el || status !== 'live') return;
+    let timer = 0;
+    const update = () => {
+      const st = settingsRef.current;
+      const { w, h, scale } = size.current;
+      if (!w || !h) return;
+      const nativeW = w / scale, nativeH = h / scale;
+      const want = touch || !fit ? 1 : fitScale(nativeW, nativeH, el.clientWidth, el.clientHeight);
+      if (Math.abs(want - autoScale.current) < 0.1 && !(want === 1 && autoScale.current !== 1)) return;
+      autoScale.current = want;
+      if (st.scale === 0) send(optMessage(st, vcRef.current, want));
+    };
+    const ro = new ResizeObserver(() => { clearTimeout(timer); timer = window.setTimeout(update, 700); });
+    ro.observe(el);
+    timer = window.setTimeout(update, 300);
+    return () => { ro.disconnect(); clearTimeout(timer); };
+  }, [status, fit, dims.w]);
 
   // ----- input -----
   const send = (m: any) => {
@@ -405,7 +482,7 @@ export function RemoteDesktop({ id }: { id: string }) {
     const s = { ...settingsRef.current, ...patch };
     setSettingsState(s);
     saveSettings(s);
-    send(optMessage(s, vcRef.current));
+    send(optMessage(s, vcRef.current, autoScale.current));
     if ('direct' in patch) {
       if (s.direct && vcRef.current && RTCLink.supported()) rtcRef.current?.start().catch(() => setPath('relay'));
       else { rtcRef.current?.stop(); setPath('relay'); }
@@ -457,6 +534,7 @@ export function RemoteDesktop({ id }: { id: string }) {
     else document.documentElement.requestFullscreen().catch(() => {});
   };
 
+  const reconnect = () => { retries.current = 0; userEnded.current = false; setGen((g) => g + 1); };
   const name = dev.data ? deviceName(dev.data) : '…';
   return (
     <div class="rd">
@@ -464,7 +542,7 @@ export function RemoteDesktop({ id }: { id: string }) {
         <div class="rd-title">
           <Icon name="pointer" size={16} />
           <strong>{name}</strong>
-          <span class={'rd-status ' + status}><span class="dot" />{status === 'live' ? 'Live' : status === 'ended' ? 'Disconnected' : 'Connecting…'}</span>
+          <span class={'rd-status ' + status}><span class="dot" />{status === 'live' ? 'Live' : status === 'ended' ? 'Disconnected' : status === 'reconnecting' ? 'Reconnecting…' : 'Connecting…'}</span>
           {status === 'live' && (
             <button class="rd-statline mono" onClick={() => setShowSettings(!showSettings)} title="Stream details and settings">
               {agentStats?.mode === 'h264' ? 'H.264' : 'Images'}{path === 'direct' ? ' · direct' : ''} · {stats.fps} fps · {fmtRate(stats.kbps)}{agentStats && agentStats.rtt > 0 ? ` · ${agentStats.rtt} ms` : ''}
@@ -499,8 +577,8 @@ export function RemoteDesktop({ id }: { id: string }) {
           <Button size="sm" variant="ghost" icon="refresh" onClick={() => send({ t: 'refresh' })} title="Refresh screen" />
           <Button size="sm" variant="ghost" icon="maximize" onClick={fullscreen} title="Full screen" />
           {status === 'ended'
-            ? <Button size="sm" variant="primary" icon="refresh" onClick={() => setGen(gen + 1)}>Reconnect</Button>
-            : <Button size="sm" variant="danger" icon="x" onClick={() => { wsRef.current?.close(); window.close(); }}>End</Button>}
+            ? <Button size="sm" variant="primary" icon="refresh" onClick={reconnect}>Reconnect</Button>
+            : <Button size="sm" variant="danger" icon="x" onClick={() => { userEnded.current = true; wsRef.current?.close(); window.close(); }}>End</Button>}
         </div>
       </header>
       {warning && <div class="rd-warn"><Icon name="alert" size={16} /> {warning}</div>}
@@ -512,7 +590,8 @@ export function RemoteDesktop({ id }: { id: string }) {
       <div class="rd-main">
       <div ref={stage} class={'rd-stage ' + (fitMode ? 'fit' : 'actual') + (touch ? ' touch' : '')}
         onDragOver={stageDragOver} onDragLeave={() => setDragOver(false)} onDrop={stageDrop}>
-        <canvas ref={canvas} tabIndex={0} class={status === 'live' ? '' : 'hidden'} />
+        <canvas ref={canvas} tabIndex={0} class={status === 'live' ? '' : 'hidden'}
+          style={!fitMode && dims.w ? { width: dims.w / (window.devicePixelRatio || 1) + 'px', height: dims.h / (window.devicePixelRatio || 1) + 'px' } : undefined} />
         {dragOver && <div class="rd-drop"><Icon name="upload" size={32} /><span>Drop to copy here on the remote computer<br /><small>into the folder or desktop under the pointer</small></span></div>}
         {status !== 'live' && (
           <div class="rd-overlay">
@@ -522,10 +601,12 @@ export function RemoteDesktop({ id }: { id: string }) {
                 <strong>Couldn't start remote control</strong>
                 <p>{error}</p>
                 <p class="muted small">Tip: RustDesk on the device page works as a backup connection.</p>
-                <Button icon="refresh" onClick={() => setGen(gen + 1)}>Try again</Button>
+                <Button icon="refresh" onClick={reconnect}>Try again</Button>
               </div>
             ) : status === 'ended' ? (
-              <div class="rd-msg"><strong>Session ended</strong><Button icon="refresh" onClick={() => setGen(gen + 1)}>Reconnect</Button></div>
+              <div class="rd-msg"><strong>Session ended</strong><Button icon="refresh" onClick={reconnect}>Reconnect</Button></div>
+            ) : status === 'reconnecting' ? (
+              <div class="rd-msg"><span class="spinner" /><strong>Connection lost, reconnecting…</strong><p class="muted">Try {Math.max(1, retries.current)} of {RETRY_DELAYS.length}</p></div>
             ) : (
               <div class="rd-msg"><span class="spinner" /><strong>Starting session…</strong><p class="muted">Launching the capture helper on the device</p></div>
             )}
@@ -607,6 +688,15 @@ function StreamPanel({ settings, stats, path, viewerFps, vc, onChange, onClose }
           <button class={settings.mode === 'images' ? 'on' : ''} onClick={() => onChange({ mode: 'images' })}>Images</button>
         </div>
       </label>
+      {settings.mode === 'auto' && (
+        <label>Encoder
+          <div class="rd-seg" title="Where the device compresses the video. The GPU takes the work off the remote computer's processor.">
+            <button class={settings.enc === '' ? 'on' : ''} onClick={() => onChange({ enc: '' })}>Auto</button>
+            <button class={settings.enc === 'hw' ? 'on' : ''} onClick={() => onChange({ enc: 'hw' })}>GPU</button>
+            <button class={settings.enc === 'sw' ? 'on' : ''} onClick={() => onChange({ enc: 'sw' })}>Software</button>
+          </div>
+        </label>
+      )}
       <label>Clipboard
         <div class="rd-seg">
           <button class={settings.clip ? 'on' : ''} onClick={() => onChange({ clip: true })}>Shared</button>
@@ -628,7 +718,10 @@ function StreamPanel({ settings, stats, path, viewerFps, vc, onChange, onClose }
             <tr><td>Path</td><td>{path === 'direct' ? 'Direct (WebRTC)' : path === 'connecting' ? 'Trying a direct connection…' : 'Via the Apex server'}</td></tr>
             <tr><td>Round trip</td><td>{stats.rtt ? stats.rtt + ' ms' : '–'}</td></tr>
             <tr><td>Capture</td><td>{stats.cap.toFixed(1)} ms ({stats.capture})</td></tr>
-            <tr><td>Encode</td><td>{stats.enc.toFixed(1)} ms</td></tr>
+            <tr><td>Encode</td><td>{stats.enc.toFixed(1)} ms{video && stats.encoder ? ` (${stats.encoder})` : ''}</td></tr>
+            {video && settings.enc !== 'sw' && stats.hwenc?.startsWith('unavailable') && (
+              <tr><td>GPU</td><td>{stats.hwenc.replace(/^unavailable: /, 'Not used: ')}</td></tr>
+            )}
           </tbody>
         </table>
       )}

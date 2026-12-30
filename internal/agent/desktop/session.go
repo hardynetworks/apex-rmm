@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -35,6 +34,7 @@ type inMsg struct {
 	VC   bool    `json:"vc"`   // the viewer can decode H.264
 	BW   int     `json:"bw"`   // bandwidth limit in kbit/s (0 = automatic, -1 = unchanged)
 	Mode string  `json:"mode"` // "images" forces JPEG tiles
+	Enc  *string `json:"enc"`  // H.264 encoder: "" automatic (GPU first), "hw", "sw" (OpenH264)
 
 	Clip  *bool    `json:"clip"`  // opt: sync the clipboard both ways
 	ID    uint32   `json:"id"`    // fdrop / fclip request id
@@ -74,6 +74,7 @@ type encodeJob struct {
 	bitrate  int
 	fps      int
 	key      bool // force a keyframe
+	enc      string
 	at       time.Time
 }
 
@@ -147,11 +148,22 @@ func Run(server, session, token string) error {
 	go func() {
 		defer close(done)
 		ws.SetReadLimit(4 << 20)
+		// The server pings every 10 s. If nothing at all arrives for a minute the connection is
+		// dead (the network went away without closing it): end the session instead of capturing
+		// and encoding for nobody.
+		alive := func() { _ = ws.SetReadDeadline(time.Now().Add(time.Minute)) }
+		alive()
+		ws.SetPingHandler(func(data string) error {
+			alive()
+			_ = ws.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(10*time.Second))
+			return nil
+		})
 		for {
 			mt, b, err := ws.ReadMessage()
 			if err != nil {
 				return
 			}
+			alive()
 			if mt == websocket.BinaryMessage {
 				files.binary(b)
 				continue
@@ -303,7 +315,7 @@ func Run(server, session, token string) error {
 	results := make(chan encodeResult, 2)
 	go func() {
 		enc := &Encoder{}
-		var venc *H264Encoder
+		var venc VideoEncoder
 		defer func() {
 			if venc != nil {
 				venc.Close()
@@ -319,23 +331,25 @@ func Run(server, session, token string) error {
 			f := Scale(j.frame, j.scale, &scaled)
 			if j.video {
 				w, h := f.W&^1, f.H&^1
-				if venc == nil || venc.W != w || venc.H != h {
-					if venc != nil {
+				if venc != nil {
+					vw, vh := venc.Size()
+					// A different size, or the viewer switched between GPU and software.
+					wantHW := j.enc != EncSoftware
+					if vw != w || vh != h || (venc.Hardware() && !wantHW) || (!venc.Hardware() && wantHW && hwUsable()) {
 						venc.Close()
 						venc = nil
 					}
-					lib, _ := VideoCodec()
-					if lib == nil {
-						results <- encodeResult{videoErr: errors.New("encoder not available")}
-						continue
-					}
+				}
+				if venc == nil {
 					var err error
-					if venc, err = NewH264Encoder(lib, w, h, j.bitrate, float64(j.fps)); err != nil {
+					if venc, err = NewVideoEncoder(j.enc, w, h, j.bitrate, float64(j.fps)); err != nil {
 						results <- encodeResult{videoErr: err}
 						continue
 					}
+					currentEncoder.Store(venc.Name())
 					prev = prev[:0]
 					refine = 0
+					j.key = true
 				}
 				if !lastVideo || lastW != w || lastH != h {
 					lastW, lastH, lastVideo = w, h, true
@@ -360,9 +374,22 @@ func Run(server, session, token string) error {
 					venc.ForceKeyframe()
 				}
 				data, key, err := venc.Encode(f, j.at.UnixMilli())
-				if err != nil {
+				if err != nil && venc.Hardware() {
+					// The GPU encoder failed mid-session: carry on with OpenH264.
+					markHWBroken(err)
 					venc.Close()
 					venc = nil
+					var err2 error
+					if venc, err2 = NewVideoEncoder(EncSoftware, w, h, j.bitrate, float64(j.fps)); err2 == nil {
+						currentEncoder.Store(venc.Name())
+						data, key, err = venc.Encode(f, j.at.UnixMilli())
+					}
+				}
+				if err != nil {
+					if venc != nil {
+						venc.Close()
+						venc = nil
+					}
 					lastVideo = false
 					results <- encodeResult{videoErr: err}
 					continue
@@ -431,7 +458,8 @@ func Run(server, session, token string) error {
 		// video
 		wantVideo     bool // the viewer can decode H.264 and didn't ask for images
 		videoOff      string
-		bwCap         int // bit/s chosen by the viewer, 0 = automatic
+		encPref       string // EncAuto / EncHardware / EncSoftware
+		bwCap         int    // bit/s chosen by the viewer, 0 = automatic
 		bitrate       = 1_500_000
 		needKey       bool
 		sentAt        = map[uint32]sentFrame{}
@@ -466,13 +494,13 @@ func Run(server, session, token string) error {
 		if !wantVideo || videoOff != "" {
 			return false
 		}
-		lib, _ := VideoCodec()
-		return lib != nil
+		ok, _ := videoAvailable()
+		return ok
 	}
 	videoWindow := func() int { return max(4, fps/4) } // about 250 ms of frames in flight
 
 	hello := func() error {
-		_, codec := VideoCodec()
+		_, codec := videoAvailable()
 		return c.json(map[string]any{"t": "hello", "os": runtime.GOOS, "displays": scr.Displays(), "display": scr.Current(), "warning": scr.Warning(), "files": true, "video": codec})
 	}
 	if err := hello(); err != nil {
@@ -713,6 +741,10 @@ func Run(server, session, token string) error {
 					clips.enable(*m.Clip)
 				}
 				wantVideo = m.VC && m.Mode != "images"
+				if m.Enc != nil && *m.Enc != encPref {
+					encPref = *m.Enc
+					videoOff = "" // a new choice gets a fresh try
+				}
 				if m.BW >= 0 {
 					bwCap = m.BW * 1000
 					if bwCap > 0 {
@@ -794,7 +826,7 @@ func Run(server, session, token string) error {
 			b.Stride = f.Stride
 			copy(b.Pix, f.Pix)
 			jobs <- encodeJob{frame: b, scale: scale, quality: quality, proto: proto, reset: reset, adaptive: proto >= 2,
-				video: video, bitrate: bitrate, fps: encoderFps(sendFps, fps), key: needKey && video, at: lastCapture}
+				video: video, bitrate: bitrate, fps: encoderFps(sendFps, fps), key: needKey && video, enc: encPref, at: lastCapture}
 			reset = false
 			if video {
 				needKey = false
@@ -808,7 +840,7 @@ func Run(server, session, token string) error {
 				if video {
 					mode = "h264"
 				}
-				_, status = VideoCodec()
+				_, status = videoAvailable()
 				if videoOff != "" {
 					status = videoOff
 				}
@@ -820,7 +852,7 @@ func Run(server, session, token string) error {
 				}
 				_ = c.json(map[string]any{"t": "stats", "mode": mode, "codec": status, "fps": float64(stFrames) / secs,
 					"kbps": float64(stBytes) * 8 / 1000 / secs, "target": bitrate / 1000, "rtt": srtt.Milliseconds(),
-					"cap": avg(stCap, stCaptures), "enc": avg(stEnc, max(stFrames, 1)), "capture": captureMethod(scr), "congested": congested, "path": map[bool]string{true: "direct", false: "relay"}[rtcOn]})
+					"cap": avg(stCap, stCaptures), "enc": avg(stEnc, max(stFrames, 1)), "capture": captureMethod(scr), "congested": congested, "encoder": currentEncoder.Load(), "hwenc": hwInfo(), "path": map[bool]string{true: "direct", false: "relay"}[rtcOn]})
 				stCap, stEnc, stFrames, stBytes, stCaptures = 0, 0, 0, 0, 0
 				lastStats = time.Now()
 			}

@@ -8,9 +8,11 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T = any>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T = any>(method: string, path: string, body?: unknown, timeoutMs?: number): Promise<T> {
   const res = await fetch('/api' + path, {
     method,
+    // A timeout gives up on a request stuck on a dead connection instead of waiting forever.
+    signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined,
     credentials: 'same-origin',
     headers: body !== undefined ? { 'Content-Type': 'application/json', 'X-Apex-CSRF': '1' } : { 'X-Apex-CSRF': '1' },
     body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -33,7 +35,7 @@ async function request<T = any>(method: string, path: string, body?: unknown): P
 
 export const api = {
   get: <T = any>(p: string) => request<T>('GET', p),
-  post: <T = any>(p: string, b: unknown = {}) => request<T>('POST', p, b),
+  post: <T = any>(p: string, b: unknown = {}, timeoutMs?: number) => request<T>('POST', p, b, timeoutMs),
   put: <T = any>(p: string, b: unknown) => request<T>('PUT', p, b),
   patch: <T = any>(p: string, b: unknown) => request<T>('PATCH', p, b),
   del: <T = any>(p: string) => request<T>('DELETE', p),
